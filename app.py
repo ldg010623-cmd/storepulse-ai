@@ -68,6 +68,9 @@ SEASON_KO = {
     "Winter": "겨울 (Winter)",
 }
 
+DOS_LOW_THRESHOLD = 1.5
+DOS_HIGH_THRESHOLD = 2.8
+
 
 def inject_custom_css() -> None:
     st.markdown(
@@ -262,19 +265,16 @@ def load_and_preprocess_clothing(csv_source) -> pd.DataFrame:
     if missing:
         raise ValueError(f"데이터셋에 필수 컬럼이 누락되어 있습니다: {missing}")
 
-    # 패션·의류(Clothing) 카테고리만 필터링
     df = df_raw[df_raw["Category"].astype(str).str.strip() == "Clothing"].copy()
     df["Date"] = pd.to_datetime(df["Date"])
     df = df.sort_values(["Store ID", "Product ID", "Date"]).reset_index(drop=True)
 
-    # 매장 및 SPA 라이프웨어 품목 시맨틱 매핑
     df["Store_Label"] = df["Store ID"].map(
         lambda x: STORE_PROFILES.get(x, f"{x} · 표준 리테일 매장")
     )
     df["Product_Label"] = df["Product ID"].map(get_sku_label)
     df["SKU_Tag"] = df["Product ID"].map(get_sku_tag)
 
-    # 시계열 및 가격 경쟁력 파생변수 생성
     grp = df.groupby(["Store ID", "Product ID"])["Units Sold"]
     df["Sales_Rolling_7d"] = grp.transform(
         lambda s: s.shift(1).rolling(7, min_periods=1).mean()
@@ -304,8 +304,7 @@ def load_and_preprocess_clothing(csv_source) -> pd.DataFrame:
 # ==============================================================================
 @st.cache_resource(show_spinner=False)
 def train_demand_model(df: pd.DataFrame) -> dict:
-    # 주의: 원본 CSV의 'Demand Forecast'는 타깃(Units Sold)과 직접 연동된 벤치마크 컬럼이므로
-    # 데이터 누수(Data Leakage)를 방지하기 위해 학습 입력 변수(X)에서 명시적으로 제외함
+    # 원본 CSV의 'Demand Forecast'는 데이터 누수 방지를 위해 학습 입력(X)에서 제외
     num_features = [
         "Inventory Level",
         "Sales_Rolling_7d",
@@ -365,11 +364,9 @@ def train_demand_model(df: pd.DataFrame) -> dict:
     rmse = float(np.sqrt(mean_squared_error(y_test, y_pred)))
     r2 = float(r2_score(y_test, y_pred))
 
-    # 이동평균 단순 기준선(Naive Baseline) 오차와 비교
     naive_pred = test_df["Sales_Rolling_7d"].values
     naive_mae = float(mean_absolute_error(y_test, naive_pred))
 
-    # 원-핫 인코딩된 변수 중요도를 원본 비즈니스 변수 단위로 집계
     ohe = pipeline.named_steps["prep"].named_transformers_["cat"]
     cat_ohe_names = list(ohe.get_feature_names_out(cat_features))
     all_transformed_names = num_features + cat_ohe_names
@@ -508,7 +505,6 @@ def predict_hybrid_demand(
     X_in = pd.DataFrame([input_dict])[model_bundle["feature_cols"]]
     ml_raw_pred = float(np.clip(model_bundle["pipeline"].predict(X_in)[0], 1.0, None))
 
-    # SPA 리테일 도메인 탄력성 레이어 (할인 가격탄력성 + 경쟁사 대비 가격차 + 기상·품목 적합도)
     discount_lift = 1.0 + 0.016 * discount_pct + 0.00022 * (discount_pct**2)
     comp_effect = float(np.clip(1.0 + 0.42 * (1.0 - gap_ratio), 0.72, 1.35))
     promo_lift = 1.10 if promo_flag == 1 else 1.00
@@ -542,7 +538,7 @@ def evaluate_store_pnl(
     cogs_rate: float,
     holding_loss_rate: float,
     stockout_penalty_rate: float,
-    horizon_days: int = 7,
+    horizon_days: int = 3,
 ) -> dict:
     eff_price = list_price * (1.0 - discount_pct / 100.0)
     unit_cost = list_price * cogs_rate
@@ -576,7 +572,36 @@ def evaluate_store_pnl(
 
 
 # ==============================================================================
-# 6. 메인 애플리케이션 실행부
+# 6. 위젯 충돌 방지용 상태 예약 콜백 및 초기화 헬퍼
+# ==============================================================================
+def request_preset(mode: str) -> None:
+    """프리셋 버튼 클릭 시 위젯 생성 이전에 상태를 갱신하도록 예약 플래그를 기록합니다."""
+    st.session_state["pending_preset"] = mode
+
+
+def sync_sim_state_from_row(row: pd.Series, sku_key: str) -> None:
+    """선택된 매장·품목의 최신 데이터로 시뮬레이터 슬라이더 초기값을 안전하게 동기화합니다."""
+    st.session_state["active_sku_key"] = sku_key
+    st.session_state["sim_price"] = float(
+        np.clip(round(float(row["Price"]), 1), 5.0, 150.0)
+    )
+    st.session_state["sim_discount"] = int(
+        np.clip(int(round(float(row["Discount"]) / 5.0) * 5), 0, 35)
+    )
+    st.session_state["sim_comp"] = float(
+        np.clip(round(float(row["Competitor Pricing"]), 1), 5.0, 150.0)
+    )
+    w_val = str(row["Weather Condition"])
+    s_val = str(row["Seasonality"])
+    st.session_state["sim_weather"] = w_val if w_val in WEATHER_KO else "Sunny"
+    st.session_state["sim_season"] = s_val if s_val in SEASON_KO else "Winter"
+    st.session_state["sim_promo"] = 1 if int(row["Holiday/Promotion"]) == 1 else 0
+    st.session_state["sim_inv"] = int(np.clip(int(row["Inventory Level"]), 0, 600))
+    st.session_state["sim_cover"] = 3
+
+
+# ==============================================================================
+# 7. 메인 애플리케이션 실행부
 # ==============================================================================
 def main() -> None:
     inject_custom_css()
@@ -584,7 +609,6 @@ def main() -> None:
     if not check_authentication():
         return
 
-    # 데이터 파일 탐색 (루트 또는 data/ 하위 폴더 자동 감지, 없을 시 업로드 지원)
     candidate_paths = [
         Path("retail_store_inventory.csv"),
         Path("data/retail_store_inventory.csv"),
@@ -611,8 +635,64 @@ def main() -> None:
         )
         model_bundle = train_demand_model(df)
 
-    # 시나리오 프리셋 상태 초기화
     if "preset_notice" not in st.session_state:
+        st.session_state["preset_notice"] = ""
+
+    store_ids = sorted(df["Store ID"].unique())
+    store_label_map = {sid: STORE_PROFILES.get(sid, sid) for sid in store_ids}
+    if (
+        "selected_store" not in st.session_state
+        or st.session_state["selected_store"] not in store_ids
+    ):
+        st.session_state["selected_store"] = store_ids[0]
+
+    # --------------------------------------------------------------------------
+    # 사이드바 위젯 생성 전에 예약된 프리셋 상태를 먼저 반영 (위젯 충돌 에러 원천 방지)
+    # --------------------------------------------------------------------------
+    pending_mode = st.session_state.pop("pending_preset", None)
+    cur_store = st.session_state["selected_store"]
+    avail_products = sorted(df[df["Store ID"] == cur_store]["Product ID"].unique())
+
+    if pending_mode == "A":
+        target_pid = "P0001" if "P0001" in avail_products else avail_products[0]
+        st.session_state["selected_product"] = target_pid
+        t_row = (
+            df[(df["Store ID"] == cur_store) & (df["Product ID"] == target_pid)]
+            .sort_values("Date")
+            .iloc[-1]
+        )
+        sync_sim_state_from_row(t_row, f"{cur_store}_{target_pid}")
+        st.session_state["sim_weather"] = "Snowy"
+        st.session_state["sim_season"] = "Winter"
+        st.session_state["sim_discount"] = 5
+        st.session_state["sim_promo"] = 1
+        st.session_state["sim_inv"] = 135
+        st.session_state["sim_cover"] = 3
+        st.session_state["preset_notice"] = (
+            "시나리오 A 적용됨: 겨울철 급격한 강설·한파 예보 상황에서 기능성 발열 이너웨어(P0001)의 "
+            "수요 급증에 대비해 결품을 방어하고 전면 매대(VMD)를 전환하는 점장 의사결정 모드입니다."
+        )
+    elif pending_mode == "B":
+        target_pid = "P0004" if "P0004" in avail_products else avail_products[-1]
+        st.session_state["selected_product"] = target_pid
+        t_row = (
+            df[(df["Store ID"] == cur_store) & (df["Product ID"] == target_pid)]
+            .sort_values("Date")
+            .iloc[-1]
+        )
+        sync_sim_state_from_row(t_row, f"{cur_store}_{target_pid}")
+        st.session_state["sim_weather"] = "Sunny"
+        st.session_state["sim_season"] = "Spring"
+        st.session_state["sim_discount"] = 15
+        st.session_state["sim_promo"] = 1
+        st.session_state["sim_inv"] = 480
+        st.session_state["sim_cover"] = 3
+        st.session_state["preset_notice"] = (
+            "시나리오 B 적용됨: 봄 시즌 전환기 기온 상승으로 과잉 적체된 플리스 재킷(P0004)의 "
+            "신규 발주를 중단하고, 매장 마진을 지키는 최적 마크다운(Tab 3 연동)을 검토하는 모드입니다."
+        )
+    elif pending_mode == "RESET":
+        st.session_state["active_sku_key"] = ""
         st.session_state["preset_notice"] = ""
 
     # --------------------------------------------------------------------------
@@ -620,14 +700,6 @@ def main() -> None:
     # --------------------------------------------------------------------------
     with st.sidebar:
         st.markdown("### 🏬 매장 및 주력 품목 선택")
-        store_ids = sorted(df["Store ID"].unique())
-        store_label_map = {
-            sid: STORE_PROFILES.get(sid, sid) for sid in store_ids
-        }
-
-        if "selected_store" not in st.session_state:
-            st.session_state["selected_store"] = store_ids[0]
-
         selected_store = st.selectbox(
             "운영 매장 (Store)",
             options=store_ids,
@@ -676,7 +748,6 @@ def main() -> None:
     holding_rate = holding_pct / 100.0
     stockout_rate = stockout_pct / 100.0
 
-    # 현재 선택된 매장·품목 데이터 필터링
     sku_df = (
         df[
             (df["Store ID"] == selected_store)
@@ -686,6 +757,12 @@ def main() -> None:
         .reset_index(drop=True)
     )
     latest_row = sku_df.iloc[-1]
+
+    # 사이드바에서 매장·품목이 변경된 경우 Tab 2 위젯 렌더링 전에 초기값 동기화
+    sku_key_prefix = f"{selected_store}_{selected_product}"
+    if st.session_state.get("active_sku_key") != sku_key_prefix:
+        sync_sim_state_from_row(latest_row, sku_key_prefix)
+        st.session_state["preset_notice"] = ""
 
     # --------------------------------------------------------------------------
     # 상단 엔터프라이즈 히어로 배너
@@ -705,9 +782,6 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # --------------------------------------------------------------------------
-    # 4대 핵심 의사결정 탭 구성
-    # --------------------------------------------------------------------------
     tab1, tab2, tab3, tab4 = st.tabs(
         [
             "📊 1. 일일 매장 경영 브리핑",
@@ -725,10 +799,10 @@ def main() -> None:
         recent_avg_sales = float(sku_df.tail(14)["Units Sold"].mean())
         dos = current_stock / max(recent_avg_sales, 0.5)
 
-        if dos < 2.2:
+        if dos < DOS_LOW_THRESHOLD:
             status_text = "결품 위험 (긴급 보충 필요)"
             pill_cls = "pill-danger"
-        elif dos <= 5.5:
+        elif dos <= DOS_HIGH_THRESHOLD:
             status_text = "적정 회전 (건전 재고)"
             pill_cls = "pill-good"
         else:
@@ -764,7 +838,7 @@ def main() -> None:
                 <div class="kpi-card">
                     <div class="kpi-label">예상 재고 소진일수 (DOS)</div>
                     <div class="kpi-value">{dos:.1f} 일분</div>
-                    <div class="kpi-note">권장 안전 회전 구간: 2.5일 ~ 5.0일</div>
+                    <div class="kpi-note">권장 안전 회전 구간: {DOS_LOW_THRESHOLD:.1f}일 ~ {DOS_HIGH_THRESHOLD:.1f}일</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -869,10 +943,10 @@ def main() -> None:
             lambda x: PRODUCT_PROFILES.get(x, ("베이직 의류", ""))[0]
         )
         latest_store_snap["상태"] = np.where(
-            latest_store_snap["예상소진일수(DOS)"] < 2.2,
+            latest_store_snap["예상소진일수(DOS)"] < DOS_LOW_THRESHOLD,
             "결품 위험",
             np.where(
-                latest_store_snap["예상소진일수(DOS)"] <= 5.5,
+                latest_store_snap["예상소진일수(DOS)"] <= DOS_HIGH_THRESHOLD,
                 "적정 회전",
                 "과잉 적체",
             ),
@@ -890,16 +964,16 @@ def main() -> None:
             },
         )
         fig_dos.add_hline(
-            y=2.2,
+            y=DOS_LOW_THRESHOLD,
             line_dash="dot",
             line_color="#DC2626",
-            annotation_text="결품 위험선 (2.2일)",
+            annotation_text=f"결품 위험선 ({DOS_LOW_THRESHOLD}일)",
         )
         fig_dos.add_hline(
-            y=5.5,
+            y=DOS_HIGH_THRESHOLD,
             line_dash="dot",
             line_color="#D97706",
-            annotation_text="과잉 적체선 (5.5일)",
+            annotation_text=f"과잉 적체선 ({DOS_HIGH_THRESHOLD}일)",
         )
         fig_dos.update_layout(
             height=300,
@@ -917,65 +991,27 @@ def main() -> None:
         st.markdown("#### ⚡ 발표 시연 및 현장 의사결정 원클릭 시나리오 프리셋")
         p_col1, p_col2, p_col3 = st.columns(3)
 
-        sku_key_prefix = f"{selected_store}_{selected_product}"
-        if st.session_state.get("active_sku_key") != sku_key_prefix:
-            st.session_state["active_sku_key"] = sku_key_prefix
-            st.session_state["sim_price"] = float(round(latest_row["Price"], 1))
-            st.session_state["sim_discount"] = int(latest_row["Discount"])
-            st.session_state["sim_comp"] = float(
-                round(latest_row["Competitor Pricing"], 1)
-            )
-            st.session_state["sim_weather"] = str(latest_row["Weather Condition"])
-            st.session_state["sim_season"] = str(latest_row["Seasonality"])
-            st.session_state["sim_promo"] = int(latest_row["Holiday/Promotion"])
-            st.session_state["sim_inv"] = int(latest_row["Inventory Level"])
-            st.session_state["sim_cover"] = 4
-            st.session_state["preset_notice"] = ""
-
         with p_col1:
-            if st.button(
+            st.button(
                 "❄️ 시나리오 A: 급격한 한파·강설 예보 (결품 방어 발주)",
                 use_container_width=True,
-            ):
-                st.session_state["selected_product"] = "P0001"
-                st.session_state["sim_weather"] = "Snowy"
-                st.session_state["sim_season"] = "Winter"
-                st.session_state["sim_discount"] = 5
-                st.session_state["sim_promo"] = 1
-                st.session_state["sim_inv"] = 140
-                st.session_state["sim_cover"] = 5
-                st.session_state["preset_notice"] = (
-                    "시나리오 A 적용됨: 겨울철 급격한 강설·한파 예보 상황에서 기능성 발열 이너웨어(P0001)의 "
-                    "수요 급증에 대비해 결품을 방어하고 전면 매대(VMD)를 전환하는 점장 의사결정 모드입니다."
-                )
-                st.rerun()
-
+                on_click=request_preset,
+                args=("A",),
+            )
         with p_col2:
-            if st.button(
+            st.button(
                 "🏷️ 시나리오 B: 시즌 전환기 재고 적체 (손익 방어 마크다운)",
                 use_container_width=True,
-            ):
-                st.session_state["selected_product"] = "P0004"
-                st.session_state["sim_weather"] = "Sunny"
-                st.session_state["sim_season"] = "Spring"
-                st.session_state["sim_discount"] = 15
-                st.session_state["sim_promo"] = 1
-                st.session_state["sim_inv"] = 460
-                st.session_state["sim_cover"] = 3
-                st.session_state["preset_notice"] = (
-                    "시나리오 B 적용됨: 봄 시즌 전환기 기온 상승으로 과잉 적체된 플리스 재킷(P0004)의 "
-                    "신규 발주를 중단하고, 매장 마진을 지키는 최적 마크다운(Tab 3 연동)을 검토하는 모드입니다."
-                )
-                st.rerun()
-
+                on_click=request_preset,
+                args=("B",),
+            )
         with p_col3:
-            if st.button(
+            st.button(
                 "🔄 현재 품목 최신 데이터 기준으로 초기화",
                 use_container_width=True,
-            ):
-                st.session_state["active_sku_key"] = ""
-                st.session_state["preset_notice"] = ""
-                st.rerun()
+                on_click=request_preset,
+                args=("RESET",),
+            )
 
         if st.session_state["preset_notice"]:
             st.info(st.session_state["preset_notice"])
@@ -986,9 +1022,9 @@ def main() -> None:
             st.markdown("#### 🎛️ 매장 운영 및 외부 환경 변수 입력")
             sim_price = st.slider(
                 "판매 정가 ($)",
-                min_value=10.0,
-                max_value=100.0,
-                step=0.5,
+                min_value=5.0,
+                max_value=150.0,
+                step=0.1,
                 key="sim_price",
             )
             sim_discount = st.slider(
@@ -1000,9 +1036,9 @@ def main() -> None:
             )
             sim_comp = st.slider(
                 "경쟁 브랜드 유사 품목 가격 ($)",
-                min_value=10.0,
-                max_value=105.0,
-                step=0.5,
+                min_value=5.0,
+                max_value=150.0,
+                step=0.1,
                 key="sim_comp",
             )
             c_w, c_s = st.columns(2)
@@ -1032,17 +1068,17 @@ def main() -> None:
             with c_cov:
                 sim_cover = st.slider(
                     "목표 재고 커버 일수 (리드타임+안전재고)",
-                    min_value=2,
-                    max_value=7,
+                    min_value=1,
+                    max_value=6,
                     step=1,
                     key="sim_cover",
                 )
 
             sim_inv = st.slider(
                 "현재 매장 보유 재고량 (개)",
-                min_value=30,
-                max_value=550,
-                step=10,
+                min_value=0,
+                max_value=600,
+                step=1,
                 key="sim_inv",
             )
 
@@ -1059,7 +1095,6 @@ def main() -> None:
             elasticity_weight=elasticity_weight,
         )
 
-        # 비대칭 손실(결품 기회손실 vs 과잉 보관손실)을 반영한 뉴스벤더 기반 안전재고 버퍼 계산
         eff_p = pred_res["effective_price"]
         unit_cost_est = sim_price * cogs_rate
         cu = max(eff_p - unit_cost_est, 1.0) * (1.0 + stockout_rate)
@@ -1122,7 +1157,6 @@ def main() -> None:
                 ),
             )
 
-            # 재고 수위 비교 수평 차트
             bar_comp_df = pd.DataFrame(
                 {
                     "구분": [
@@ -1156,9 +1190,8 @@ def main() -> None:
             )
             st.plotly_chart(fig_order, use_container_width=True)
 
-            # 점장 현장 실행(VMD & 매장 운영) 가이드 생성
             vmd_tips = []
-            if recommended_order >= 80:
+            if recommended_order >= 60:
                 vmd_tips.append(
                     f"<b>[긴급 발주 및 결품 방어]</b> 향후 {sim_cover}일간 약 <b>{pred_res['predicted_demand']*sim_cover:.0f}개</b>의 수요가 예상되어 "
                     f"현 재고({sim_inv}개) 유지 시 결품 기회손실이 발생할 가능성이 높습니다. 즉시 <b>{recommended_order}개 보충 발주</b>(또는 Tab 4 인근 매장 전입)를 진행하세요."
@@ -1332,7 +1365,7 @@ def main() -> None:
                 f"#### 🚚 [{get_sku_label(selected_product)}] 매장 간 수평 이동(전출·전입) 추천"
             )
             st.caption(
-                "본부 신규 발주 비용을 지출하기 전, 동일 품목의 과잉 재고 매장에서 결품 위험 매장으로 재고를 재배치(Rebalancing)하는 실행안입니다."
+                "본부 신규 발주 비용을 지출하기 전, 5개 매장 권역의 균형 소진일수를 기준으로 과잉 재고 매장에서 결품 위험 매장으로 재고를 재배치(Rebalancing)하는 실행안입니다."
             )
 
             sku_all_stores = (
@@ -1348,15 +1381,24 @@ def main() -> None:
             sku_all_stores["소진일수(DOS)"] = (
                 sku_all_stores["Inventory Level"] / sku_all_stores["일평균판매"]
             ).round(1)
-            sku_all_stores["목표적정재고(3.8일)"] = np.ceil(
-                sku_all_stores["일평균판매"] * 3.8
+
+            regional_balanced_dos = float(
+                np.clip(
+                    sku_all_stores["Inventory Level"].sum()
+                    / sku_all_stores["일평균판매"].sum(),
+                    1.6,
+                    2.8,
+                )
+            )
+            target_col_name = f"권역균형재고({regional_balanced_dos:.1f}일)"
+            sku_all_stores[target_col_name] = np.ceil(
+                sku_all_stores["일평균판매"] * regional_balanced_dos
             ).astype(int)
             sku_all_stores["과부족수량"] = (
-                sku_all_stores["Inventory Level"]
-                - sku_all_stores["목표적정재고(3.8일)"]
+                sku_all_stores["Inventory Level"] - sku_all_stores[target_col_name]
             )
 
-            donors = sku_all_stores[sku_all_stores["과부족수량"] > 15].sort_values(
+            donors = sku_all_stores[sku_all_stores["과부족수량"] > 10].sort_values(
                 "과부족수량", ascending=False
             )
             receivers = sku_all_stores[sku_all_stores["과부족수량"] < -10].sort_values(
@@ -1400,7 +1442,7 @@ def main() -> None:
                     "Inventory Level",
                     "일평균판매",
                     "소진일수(DOS)",
-                    "목표적정재고(3.8일)",
+                    target_col_name,
                     "과부족수량",
                 ]
             ].rename(
@@ -1427,7 +1469,7 @@ def main() -> None:
                 )
             else:
                 st.info(
-                    "현재 해당 품목은 매장 간 극단적 재고 불균형이 크지 않아 점간 이동 없이 개별 매장 보충 발주로 운영 가능합니다."
+                    "현재 해당 품목은 매장 간 재고 편차가 크지 않아 점간 이동 없이 개별 매장 정기 발주로 운영 가능합니다."
                 )
 
         with t_right:
